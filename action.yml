@@ -1,5 +1,5 @@
 name: "MCP Security Config Auditor"
-description: "Audit MCP (Model Context Protocol) JSON/JSONC configs in CI for leaked secrets, unpinned packages, broad filesystem scopes, and prompt injection."
+description: "Audit MCP JSON/JSONC configs in CI for leaked secrets, unpinned npx packages, broad FS scopes & prompt injection."
 author: "Deallist Software Ltd."
 branding:
   icon: "shield"
