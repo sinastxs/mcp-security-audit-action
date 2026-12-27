@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "zclxsss-compliance": {
+      "command": "docker",
+      "args": [
+        "run",
+        "-i",
+        "--rm",
+        "-e",
+        "APIFY_TOKEN",
+        "ghcr.io/sinastxs/zclxsss-compliance-mcp:1.0.0"
+      ]
+    }
+  }
+}

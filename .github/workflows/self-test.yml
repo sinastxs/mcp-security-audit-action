@@ -1,0 +1,29 @@
+name: Self-Test MCP Security Action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    name: Audit Clean Sample MCP Config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run local MCP Security Config Auditor Action
+        id: scan
+        uses: ./
+        with:
+          config_path: examples/clean-mcp.json
+          min_score: "90"
+          fail_on_critical: "true"
+      - name: Verify outputs
+        run: |
+          echo "Score=${{ steps.scan.outputs.score }} Grade=${{ steps.scan.outputs.grade }}"
+          test "${{ steps.scan.outputs.score }}" -ge 90

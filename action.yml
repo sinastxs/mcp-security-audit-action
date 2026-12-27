@@ -1,0 +1,207 @@
+name: "MCP Security Config Auditor"
+description: "Audit MCP (Model Context Protocol) JSON/JSONC configs in CI for leaked secrets, unpinned packages, broad filesystem scopes, and prompt injection."
+author: "Deallist Software Ltd."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  config_path:
+    description: "Path to the MCP configuration file (e.g. .cursor/mcp.json or claude_desktop_config.json)"
+    required: true
+    default: ".cursor/mcp.json"
+  api_url:
+    description: "Base URL of the AI & EU Compliance Edge API Worker (defaults to the hosted Deallist Cloudflare Edge API)"
+    required: false
+    default: "https://ai-compliance-edge-api.blancoligezhang.workers.dev"
+  api_key:
+    description: "Optional Polar.sh Commercial Pro API key for multi-server MCP configs (Free demo supports 1 server per request)"
+    required: false
+    default: ""
+  min_score:
+    description: "Minimum passing security score (0-100). Fails CI if audit score is below this threshold."
+    required: false
+    default: "80"
+  fail_on_critical:
+    description: "Fail the workflow if any critical finding is detected (true/false)"
+    required: false
+    default: "true"
+
+outputs:
+  score:
+    description: "Security audit score (0-100)"
+    value: ${{ steps.audit.outputs.score }}
+  grade:
+    description: "Security audit letter grade (A-F)"
+    value: ${{ steps.audit.outputs.grade }}
+  critical_count:
+    description: "Number of critical security findings"
+    value: ${{ steps.audit.outputs.critical_count }}
+  total_findings:
+    description: "Total number of findings detected"
+    value: ${{ steps.audit.outputs.total_findings }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run MCP Security Audit via Edge API
+      id: audit
+      shell: bash
+      env:
+        INPUT_CONFIG_PATH: ${{ inputs.config_path }}
+        INPUT_API_URL: ${{ inputs.api_url }}
+        INPUT_API_KEY: ${{ inputs.api_key }}
+        INPUT_MIN_SCORE: ${{ inputs.min_score }}
+        INPUT_FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical }}
+      run: |
+        node -e '
+        const fs = require("node:fs");
+
+        function escapeWorkflowData(val) {
+          return String(val ?? "")
+            .replace(/%/g, "%25")
+            .replace(/\r/g, "%0D")
+            .replace(/\n/g, "%0A");
+        }
+
+        function escapeWorkflowProperty(val) {
+          return escapeWorkflowData(val)
+            .replace(/:/g, "%3A")
+            .replace(/,/g, "%2C");
+        }
+
+        function escapeMdCell(val) {
+          return String(val ?? "")
+            .replace(/\\/g, "\\\\")
+            .replace(/\|/g, "\\|")
+            .replace(/`/g, "\\`")
+            .replace(/\r?\n/g, " ");
+        }
+
+        function escapeMdCode(val) {
+          return String(val ?? "")
+            .replace(/\|/g, "\\|")
+            .replace(/`/g, "\u0027")
+            .replace(/\r?\n/g, " ");
+        }
+
+        async function main() {
+          const configPath = process.env.INPUT_CONFIG_PATH || "";
+          if (!configPath || !fs.existsSync(configPath)) {
+            console.error(`::error::MCP config file not found at: ${escapeWorkflowData(configPath)}`);
+            process.exit(1);
+          }
+
+          const rawMinScore = process.env.INPUT_MIN_SCORE;
+          const minScore =
+            rawMinScore !== undefined && rawMinScore.trim() !== "" ? Number(rawMinScore) : 80;
+          if (!Number.isFinite(minScore) || minScore < 0 || minScore > 100) {
+            console.error(`::error::Invalid min_score input: ${escapeWorkflowData(rawMinScore)}. Must be a finite number between 0 and 100.`);
+            process.exit(1);
+          }
+
+          const apiBase = (process.env.INPUT_API_URL || "https://ai-compliance-edge-api.blancoligezhang.workers.dev").trim().replace(/\/+$/, "");
+          const endpoint = `${apiBase}/v1/mcp/audit`;
+
+          const configJson = fs.readFileSync(configPath, "utf8");
+          const headers = { "Content-Type": "application/json" };
+          if (process.env.INPUT_API_KEY && process.env.INPUT_API_KEY.trim()) {
+            headers["Authorization"] = `Bearer ${process.env.INPUT_API_KEY.trim()}`;
+          }
+
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ configJson }),
+          });
+
+          const text = await res.text();
+          let data;
+          try {
+            data = JSON.parse(text);
+          } catch {
+            console.error(`::error::Unexpected non-JSON response (${res.status}): ${escapeWorkflowData(text.slice(0, 300))}`);
+            process.exit(1);
+          }
+
+          if (!res.ok) {
+            console.error(`::error::MCP audit failed (${res.status}): ${escapeWorkflowData(data.message || data.error || "Unknown error")}`);
+            if (res.status === 402 || res.status === 401) {
+              console.error("Tip: For configs with >1 MCP server, pass a Polar.sh Commercial Pro API key via the api_key input (https://deallist.ca/tools/#pro-software).");
+            }
+            process.exit(1);
+          }
+
+          const score =
+            data.score === null || data.score === undefined ? NaN : Number(data.score);
+          const rawGrade = String(data.grade ?? "F").trim().toUpperCase();
+          const grade = /^[A-F]$/.test(rawGrade) ? rawGrade : "F";
+          const critical = Number(data.summary?.critical ?? 0);
+          const total = Number(data.summary?.totalFindings ?? 0);
+          const highCount = Number(data.summary?.high ?? 0);
+          const mediumCount = Number(data.summary?.medium ?? 0);
+          const serverCount = Number(data.summary?.serverCount ?? 0);
+
+          if (!Number.isFinite(score) || !Number.isFinite(critical) || !Number.isFinite(total)) {
+            console.error(`::error::Invalid numeric audit metrics from API (score=${escapeWorkflowData(data.score)}).`);
+            process.exit(1);
+          }
+
+          const outFile = process.env.GITHUB_OUTPUT;
+          if (outFile) {
+            fs.appendFileSync(
+              outFile,
+              `score=${score}\ngrade=${grade}\ncritical_count=${critical}\ntotal_findings=${total}\n`,
+            );
+          }
+
+          const summaryFile = process.env.GITHUB_STEP_SUMMARY;
+          if (summaryFile) {
+            const rows = (Array.isArray(data.findings) ? data.findings : [])
+              .map(
+                (f) =>
+                  `| \`${escapeMdCode(f.ruleId)}\` | **${escapeMdCell(String(f.severity || "").toUpperCase())}** | \`${escapeMdCode(f.server)}\` | ${escapeMdCell(f.title)} |`,
+              )
+              .join("\n");
+            const md = [
+              `## MCP Security Audit Report — Grade **${grade}** (${score}/100)`,
+              "",
+              `- **File:** \`${escapeMdCode(configPath)}\``,
+              `- **Servers Audited:** ${Number.isFinite(serverCount) ? serverCount : 0}`,
+              `- **Findings:** ${total} total (${critical} critical, ${Number.isFinite(highCount) ? highCount : 0} high, ${Number.isFinite(mediumCount) ? mediumCount : 0} medium)`,
+              "",
+              rows
+                ? "| Rule | Severity | Server | Finding |\n| --- | --- | --- | --- |\n" + rows
+                : "_No security findings detected._",
+              "",
+            ].join("\n");
+            fs.appendFileSync(summaryFile, md);
+          }
+
+          for (const f of Array.isArray(data.findings) ? data.findings : []) {
+            const level = f.severity === "critical" || f.severity === "high" ? "error" : "warning";
+            const titleProp = escapeWorkflowProperty(`${f.ruleId} (${f.server})`);
+            const msgData = escapeWorkflowData(`${f.title} — ${f.remediation}`);
+            console.log(`::${level} title=${titleProp}::${msgData}`);
+          }
+
+          const failOnCritical =
+            String(process.env.INPUT_FAIL_ON_CRITICAL || "true").toLowerCase() === "true";
+
+          if (failOnCritical && critical > 0) {
+            console.error(`::error::Failing CI: detected ${critical} critical MCP security finding(s).`);
+            process.exit(1);
+          }
+          if (!Number.isFinite(minScore) || !Number.isFinite(score) || score < minScore) {
+            console.error(`::error::Failing CI: MCP security score ${score} is below min_score (${minScore}).`);
+            process.exit(1);
+          }
+
+          console.log(`MCP Security Audit passed with grade ${grade} (${score}/100).`);
+        }
+
+        main().catch((err) => {
+          console.error(`::error::${escapeWorkflowData(err instanceof Error ? err.message : String(err))}`);
+          process.exit(1);
+        });
+        '
